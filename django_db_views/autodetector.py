@@ -295,40 +295,14 @@ class ViewMigrationAutoDetector(MigrationAutodetector):
         while last_node:
             migration = graph.nodes[last_node]
             if migration.operations:
-                for operation in migration.operations:
-                    if isinstance(operation, ViewRunPython):
-                        (
-                            table_name,
-                            previous_view_engine,
-                        ) = self._get_view_identifiers_from_operation(operation)
-                        if (
-                            table_name == for_table_name
-                            and previous_view_engine == engine
-                        ):
-                            return operation.code.view_definition.strip()
-                    elif isinstance(operation, SeparateDatabaseAndState):
-                        view_operations = list(
-                            filter(
-                                lambda op: isinstance(op, ViewRunPython),
-                                operation.database_operations,
-                            )
-                        )
-                        if view_operations:
-                            assert (
-                                len(view_operations) <= 1
-                            ), "SeparateDatabaseAndState can't contain more than one ViewRunPython operation"
-                            view_operation = view_operations[0]
-                            (
-                                table_name,
-                                previous_view_engine,
-                            ) = self._get_view_identifiers_from_operation(
-                                view_operation
-                            )
-                            if (
-                                table_name == for_table_name
-                                and previous_view_engine == engine
-                            ):
-                                return view_operation.code.view_definition.strip()
+                # Walk newest-first so undo→alter→redo migrations resolve to the
+                # recreated Forward* definition rather than the temporary Backward* drop.
+                for operation in reversed(migration.operations):
+                    view_definition = self._view_definition_from_operation(
+                        operation, for_table_name, engine
+                    )
+                    if view_definition is not None:
+                        return view_definition
             # right now i get only migrations from the same app.
             app_parents = list(
                 sorted(
@@ -342,6 +316,44 @@ class ViewMigrationAutoDetector(MigrationAutodetector):
             else:  # if no parents mean we found initial migration
                 last_node = None
         return ""
+
+    def _view_definition_from_operation(
+        self, operation, for_table_name: str, engine: str
+    ):
+        if isinstance(operation, ViewRunPython):
+            return self._view_definition_from_view_operation(
+                operation, for_table_name, engine
+            )
+        if isinstance(operation, SeparateDatabaseAndState):
+            view_operations = [
+                op
+                for op in operation.database_operations
+                if isinstance(op, ViewRunPython)
+            ]
+            if view_operations:
+                assert (
+                    len(view_operations) <= 1
+                ), "SeparateDatabaseAndState can't contain more than one ViewRunPython operation"
+                return self._view_definition_from_view_operation(
+                    view_operations[0], for_table_name, engine
+                )
+        return None
+
+    def _view_definition_from_view_operation(
+        self, operation, for_table_name: str, engine: str
+    ):
+        table_name, previous_view_engine = self._get_view_identifiers_from_operation(
+            operation
+        )
+        if table_name != for_table_name or previous_view_engine != engine:
+            return None
+        # Empty Backward* as code is a temporary drop (SQLite undo); keep searching.
+        if (
+            isinstance(operation.code, BackwardViewMigrationBase)
+            and not operation.code.view_definition
+        ):
+            return None
+        return operation.code.view_definition.strip()
 
     def _get_view_identifiers_from_operation(self, operation) -> tuple[str, str]:
         table_name = operation.code.table_name

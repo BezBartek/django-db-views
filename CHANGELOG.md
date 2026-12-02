@@ -2,7 +2,9 @@
 Changelogs starts from version 0.1.3
 
 ## Unreleased
-
+- Handle `BackwardViewMigration` / `BackwardMaterializedViewMigration` used as
+  `ViewRunPython.code` (SQLite undo/redo) in `makeviewmigrations` state tracking.
+  Fixes [#57](https://github.com/BezBartek/django-db-views/issues/57).
 
 ## Released
 
