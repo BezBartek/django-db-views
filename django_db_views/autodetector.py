@@ -290,9 +290,38 @@ class ViewMigrationAutoDetector(MigrationAutodetector):
         self, graph: MigrationGraph, app_label: str, for_table_name: str, engine: str
     ) -> str:
         nodes = graph.leaf_nodes(app_label)
-        last_node = nodes[0] if nodes else None
+        if not nodes:
+            return ""
 
-        while last_node:
+        # Collect all reachable same-app migrations so every branch of a merge
+        # migration is inspected rather than only the highest-sorted parent.
+        reachable = set()
+        stack = [node for node in nodes if node[0] == app_label]
+        while stack:
+            current = stack.pop()
+            if current in reachable:
+                continue
+            reachable.add(current)
+            for parent in graph.node_map[current].parents:
+                if parent[0] == app_label and parent not in reachable:
+                    stack.append(parent)
+
+        # Traverse in reverse topological order (descendants before ancestors)
+        # so a newer view change on any merge branch is always found before an
+        # older definition on a shared ancestor, regardless of branch name or depth.
+        remaining_children = {node: 0 for node in reachable}
+        for node in reachable:
+            for parent in graph.node_map[node].parents:
+                if parent in remaining_children:
+                    remaining_children[parent] += 1
+
+        ready = sorted(
+            (node for node, count in remaining_children.items() if count == 0),
+            reverse=True,
+        )
+
+        while ready:
+            last_node = ready.pop(0)
             migration = graph.nodes[last_node]
             if migration.operations:
                 for operation in migration.operations:
@@ -329,18 +358,16 @@ class ViewMigrationAutoDetector(MigrationAutodetector):
                                 and previous_view_engine == engine
                             ):
                                 return view_operation.code.view_definition.strip()
-            # right now i get only migrations from the same app.
-            app_parents = list(
-                sorted(
-                    filter(
-                        lambda x: x[0] == app_label, graph.node_map[last_node].parents
-                    )
-                )
-            )
-            if app_parents:
-                last_node = app_parents[-1]
-            else:  # if no parents mean we found initial migration
-                last_node = None
+
+            newly_ready = []
+            for parent in graph.node_map[last_node].parents:
+                if parent in remaining_children:
+                    remaining_children[parent] -= 1
+                    if remaining_children[parent] == 0:
+                        newly_ready.append(parent)
+            if newly_ready:
+                ready.extend(newly_ready)
+                ready.sort(reverse=True)
         return ""
 
     def _get_view_identifiers_from_operation(self, operation) -> tuple[str, str]:
